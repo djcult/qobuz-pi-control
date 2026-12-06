@@ -31,6 +31,43 @@ def _page_indicator(image, key_size, control_actions):
     return Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
 
 
+PERIPHERAL_ACTIONS = {"light_down", "light_up", "volume_down", "volume_up"}
+
+
+def peripheral_glyph(action, size=48):
+    from PIL import Image, ImageDraw
+
+    scale = 4
+    if action in {"light_down", "light_up"}:
+        from .light_icons import light_icon
+        glyph = light_icon(action == "light_up", size * scale)
+    else:
+        glyph = Image.new("RGBA", (48 * scale, 48 * scale))
+        draw = ImageDraw.Draw(glyph)
+
+        def rect(*bounds):
+            draw.rounded_rectangle(tuple(value * scale for value in bounds),
+                                   radius=scale, fill="white")
+
+        rect(9, 20, 15, 28)
+        draw.polygon([(14 * scale, 20 * scale), (23 * scale, 13 * scale),
+                      (23 * scale, 35 * scale)], fill="white")
+        rect(29, 23, 40, 25)
+        if action == "volume_up":
+            rect(34, 18, 36, 30)
+    return glyph.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def peripheral_tile(deck, action):
+    from StreamDeck.ImageHelpers import PILHelper
+
+    image = PILHelper.create_image(deck)
+    glyph = peripheral_glyph(action, min(48, *image.size))
+    image.paste(glyph, ((image.width - glyph.width) // 2,
+                        (image.height - glyph.height) // 2), glyph)
+    return PILHelper.to_native_format(deck, image)
+
+
 def _label_image(deck, label: str):
     from PIL import ImageDraw, ImageFont
     from StreamDeck.ImageHelpers import PILHelper
@@ -38,10 +75,19 @@ def _label_image(deck, label: str):
     image = PILHelper.create_image(deck)
     draw = ImageDraw.Draw(image)
     font = ImageFont.load_default(size=16)
-    bounds = draw.textbbox((0, 0), label, font=font)
-    x = (image.width - (bounds[2] - bounds[0])) // 2
-    y = (image.height - (bounds[3] - bounds[1])) // 2
-    draw.text((x, y), label, font=font, fill="white")
+    from textwrap import wrap
+
+    if draw.textlength(label, font=font) > image.width - 4:
+        font = ImageFont.load_default(size=11)
+        columns = max(1, int((image.width - 4) / draw.textlength("W", font=font)))
+        lines = wrap(label, width=columns)
+        if len(lines) > 5:
+            lines = [*lines[:4], lines[4][:columns - 1] + "?"]
+        label = "\n".join(lines)
+    bounds = draw.multiline_textbbox((0, 0), label, font=font, spacing=1)
+    x = (image.width - (bounds[2] - bounds[0])) // 2 - bounds[0]
+    y = (image.height - (bounds[3] - bounds[1])) // 2 - bounds[1]
+    draw.multiline_text((x, y), label, font=font, fill="white", align="center", spacing=1)
     return PILHelper.to_native_format(deck, image)
 
 
@@ -161,15 +207,8 @@ def _artwork_tiles(deck, artwork: bytes, playing: bool = False,
             def triangle(points):
                 gd.polygon([(round(x * scale), round(y * scale)) for x, y in points],
                            fill="white")
-            if action in ("light_down", "light_up"):
-                from .light_icons import light_icon
-                glyph = light_icon(action == "light_up", icon_size * scale)
-            elif action in ("volume_down", "volume_up"):
-                rect(9, 20, 15, 28, radius=1)
-                triangle([(14, 20), (23, 13), (23, 35)])
-                rect(29, 23, 40, 25, radius=1)
-                if action == "volume_up":
-                    rect(34, 18, 36, 30, radius=1)
+            if action in PERIPHERAL_ACTIONS:
+                glyph = peripheral_glyph(action, icon_size)
             elif action == "previous":  # Previous: point LEFT, with a stop bar.
                 rect(12, 13, 15, 35, radius=1)
                 triangle([(34, 12), (34, 36), (16, 24)])
@@ -181,7 +220,8 @@ def _artwork_tiles(deck, artwork: bytes, playing: bool = False,
                 rect(27, 13, 33, 35, radius=1)
             else:
                 triangle([(17, 12), (17, 36), (35, 24)])
-            glyph = glyph.resize((icon_size, icon_size), PILImage.Resampling.LANCZOS)
+            if glyph.size != (icon_size, icon_size):
+                glyph = glyph.resize((icon_size, icon_size), PILImage.Resampling.LANCZOS)
             scrim_radius = 25
             draw.ellipse((cx - scrim_radius, cy - scrim_radius,
                           cx + scrim_radius, cy + scrim_radius),

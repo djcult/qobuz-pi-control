@@ -72,3 +72,15 @@ def test_album_hold_validation(tmp_path: Path):
         path.write_text(f"[streamdeck]\nalbum_hold_seconds = {value}\n")
         with pytest.raises(ValueError, match="album_hold_seconds"):
             load_config(path)
+
+
+def test_playback_adds_source_key_to_default_buttons(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text("[playback]\nenabled = true\n", encoding="utf-8")
+    assert load_config(config).streamdeck.buttons[9] == "sources"
+
+    config.write_text(
+        '[playback]\nenabled = true\n[streamdeck.buttons]\n"9" = "display"\n',
+        encoding="utf-8",
+    )
+    assert load_config(config).streamdeck.buttons == {9: "display"}

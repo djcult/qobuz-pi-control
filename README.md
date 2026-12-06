@@ -66,7 +66,7 @@ runs the controller as the same unprivileged Linux user as qobuz-proxy.
 It assumes `~/src/qobuz-pi-control`, its local `.venv`, and `config.toml`;
 edit the template if your install differs.
 
-The proxy must be installed and running with its companion
+For Qobuz playback, install and enable the companion
 [`qobuz-proxy.service`](https://github.com/djcult/qobuz-proxy/blob/alsa-dev/contrib/qobuz-proxy.service).
 The controller connects to the HTTP API (`http://127.0.0.1:8689` by default)
 and receives the optional PCM spectrum feed over `/tmp/qobuz-pcm.sock`.
@@ -78,7 +78,6 @@ cd ~/src/qobuz-pi-control
 git switch dev
 git pull --ff-only
 uv sync --no-dev --extra streamdeck
-sudo apt-get install -y curl
 test -f config.toml
 
 # Convert the tracked template into a unit with your actual Linux user/home.
@@ -93,17 +92,45 @@ sudo systemctl enable --now qobuz-pi-control.service
 systemctl status qobuz-pi-control.service
 ```
 
-The service waits for the proxy's `GET /api/speakers` to succeed **before**
-launching the controller. `After=qobuz-proxy.service` alone only orders process
-startup; it does **not** mean the HTTP API is ready. The readiness check uses
-`curl` and retries for up to 90 seconds. If it times out, systemd restarts the
-service after five seconds and checks again. If your proxy uses a non-default
-address/port, update both `config.toml` and the readiness URL in the unit.
+The controller starts even if the proxy HTTP API is offline. Keep the proxy
+enabled at boot for Qobuz Connect. When local playback is enabled, the controller
+starts or stops the proxy explicitly as part of a source switch.
 
-After the controller has started, an API outage **does not normally kill the
-controller**: its polling loop catches HTTP errors and keeps retrying, showing
-offline feedback when appropriate. The service-level retry handles failures
-during startup (including device-initialisation failures).
+### Radio and local music
+
+Install `mpv` on the Pi. Copy the `[playback]` and `[playback.stations.*]` sections
+from `config.example.toml` into your existing `config.toml`, set
+`playback.enabled = true`, and add `"9" = "sources"` if you use a custom
+`[streamdeck.buttons]` table. The default layout puts Sources on the
+rightmost key of the middle row. The service account needs read access to `music_root` and playback access to the Audiolab DAC.
+
+On Raspberry Pi OS with polkit, run the following on the Pi to let the
+controller start and stop `qobuz-proxy.service`. Replace `pi` in the rule
+with the account that runs the controller (the unit's `User=` for a systemd
+install). If a file already exists at this path, review it before replacing it.
+
+```bash
+sudo tee /etc/polkit-1/rules.d/49-qobuz-source-switch.rules >/dev/null <<'RULE'
+polkit.addRule(function (action, subject) {
+    if (subject.user === "pi" &&
+        action.id === "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") === "qobuz-proxy.service" &&
+        (action.lookup("verb") === "start" || action.lookup("verb") === "stop")) {
+        return polkit.Result.YES;
+    }
+});
+RULE
+```
+
+Polkit loads the rule automatically. Installing it does not stop the proxy.
+
+On the Deck, **Sources → Radio** opens the station presets. **Sources → Files**
+opens the library at `/mnt/music/Lossless rerip` by default. Selecting a file
+queues it and the later tracks in that folder in filename order. Radio supports
+play/pause. File playback also supports previous/next. Select **Sources → Qobuz**
+to stop mpv and bring Qobuz Connect back online. Phone-initiated takeover and
+the mpv spectrum feed are deferred. The Qobuz spectrum clears during local
+playback.
 
 ### USB / input permissions
 

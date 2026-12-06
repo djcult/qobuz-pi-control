@@ -11,7 +11,10 @@ import re
 import aiohttp
 
 from .config import StreamDeckConfig
-from .artwork import _label_image, _artwork_tiles, _transport_image, _page_indicator
+from .artwork import (
+    PERIPHERAL_ACTIONS, _artwork_tiles, _label_image, _page_indicator,
+    _transport_image, peripheral_glyph, peripheral_tile,
+)
 from .spectrum import Spectrum, render_canvas
 from .pcm_receiver import receive_spectrum
 from .display import TileDisplay, slice_tiles
@@ -64,7 +67,7 @@ async def _download_artwork(http: aiohttp.ClientSession, url: str):
             logger.warning("Artwork attempt %d failed: %s", attempt + 1, url, exc_info=True)
     return None
 
-async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enabled: bool = False, play_album=None, home_assistant=None) -> None:
+async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enabled: bool = False, play_album=None, home_assistant=None, playback=None) -> None:
     try:
         from StreamDeck.DeviceManager import DeviceManager
     except ImportError as exc:
@@ -121,8 +124,11 @@ async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enab
                     ("artwork + all info", "artwork + title",
                      "spectrum + title", "spectrum only", "recent albums")[display_mode])
 
-    key_actions = {key: action for key, action in config.buttons.items()
-                   if ir_enabled or action not in {"volume_down", "volume_up"}}
+    key_actions = {
+        key: action for key, action in config.buttons.items()
+        if (ir_enabled or action not in {"volume_down", "volume_up"})
+        and (playback is not None or action != "sources")
+    }
 
     async def launch_album(album_id):
         nonlocal launching_album
@@ -148,15 +154,110 @@ async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enab
         home_assistant.repeat_seconds if home_assistant else 0.3,
     )
 
+    from .source_menu import PAGE_SIZE, SourceMenu
+
+    source_player = playback
+    menu = SourceMenu(source_player.config) if source_player else None
+    menu_task = None
+    source_revision = -1
+    last_labels = None
+    source_tiles = {key: _label_image(deck, "SOURCES") for key, action in key_actions.items()
+                    if menu is not None and action == "sources"}
+
+    peripheral_tiles = {
+        key: peripheral_tile(deck, action) for key, action in key_actions.items()
+        if menu is not None and action in PERIPHERAL_ACTIONS
+    }
+
+    def show_tiles(tiles, *, native=False):
+        if not native and not source_tiles:
+            display.show(tiles)
+            return
+        if not native:
+            from StreamDeck.ImageHelpers import PILHelper
+            tiles = [PILHelper.to_native_format(deck, tile.convert("RGB")) for tile in tiles]
+        for key, tile in source_tiles.items():
+            tiles[key] = tile
+        display.show_native(tiles)
+
+    def change_menu(view=""):
+        nonlocal last_render_state
+        album_presses.cancel()
+        light_presses.cancel()
+        menu.open(view)
+        last_render_state = None
+        rendered.clear()
+        display.invalidate()
+
+    async def browse(folder=None):
+        change_menu("loading")
+        try:
+            menu.root, menu.folder, menu.entries = await asyncio.to_thread(menu.list_folder, folder)
+        except (OSError, ValueError):
+            logger.warning("Could not list the music folder", exc_info=True)
+            menu.root = menu.folder = None
+            menu.entries = []
+            menu.message = "Unavailable"
+        menu.view = "files"
+
+    def menu_key(key):
+        nonlocal menu_task
+        if menu.view == "loading":
+            return
+        if key == 14:
+            change_menu("" if menu.view == "sources" else "sources")
+        elif menu.view == "sources":
+            if key == 0:
+                change_menu()
+                menu_task = asyncio.create_task(playback.select("qobuz"))
+            elif key == 1:
+                change_menu("radio")
+            elif key == 2:
+                menu_task = asyncio.create_task(browse())
+        elif key == 10 and menu.page:
+            menu.page -= 1
+        elif key == 12 and (menu.page + 1) * PAGE_SIZE < len(menu.entries):
+            menu.page += 1
+        elif key == 13 and menu.view == "files" and menu.folder != menu.root:
+            menu_task = asyncio.create_task(browse(menu.folder.parent))
+        elif 0 <= key < PAGE_SIZE:
+            index = menu.page * PAGE_SIZE + key
+            if index >= len(menu.entries):
+                return
+            entry = menu.entries[index]
+            if menu.view == "radio":
+                change_menu()
+                menu_task = asyncio.create_task(playback.select("radio", entry[0], (entry[1],)))
+            elif entry[2]:
+                menu_task = asyncio.create_task(browse(entry[1]))
+            else:
+                tracks = tuple(str(path) for _, path, folder in menu.entries[index:] if not folder)
+                change_menu()
+                menu_task = asyncio.create_task(playback.select("files", entry[0], tracks))
+
     def handle_key(key, state):
         # Resolve the key and page on the event loop, never the USB callback thread.
         if not state:
             album_presses.release(key)
             light_presses.release(key)
             return
+        if menu is not None:
+            if menu_task is not None and not menu_task.done():
+                # A switch or directory scan already owns this menu.
+                if menu.view or key_actions.get(key) == "sources":
+                    return
+            if menu.view:
+                if key_actions.get(key) == "sources" and menu.view == "sources":
+                    change_menu()
+                else:
+                    menu_key(key)
+                return
+            if key_actions.get(key) == "sources":
+                change_menu("sources")
+                return
         if key_actions.get(key) == "display":
             toggle_display()
-        elif display_mode == 4:
+        elif display_mode == 4 and (source_player is None or source_player.source == "qobuz"):
             album_id = recent_keys.get(key)
             if album_id:
                 album_presses.press(key, album_id)
@@ -196,9 +297,14 @@ async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enab
             while True:
                 try:
                     status = await get_status()
-                    recents.observe(status)
+                    if status.get("source", "qobuz") == "qobuz":
+                        recents.observe(status)
                     latest_status = status
                     status_error = False
+                    if status.get("source", "qobuz") != "qobuz":
+                        last_now_playing = {}
+                        artwork_bytes = None
+                        last_art_url = None
                     playback = status.get("status", "disconnected")
                     reported_now_playing = status.get("now_playing") or {}
                     # Keep complete metadata across transient track transitions.
@@ -249,11 +355,58 @@ async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enab
     async def render_feedback() -> None:
         nonlocal last_render_state, title_started_at, last_title
         nonlocal frame_count, frame_total_seconds, frame_max_seconds, frame_report_at
+        nonlocal source_revision, spectrum, last_labels
         # Yield between frames; status polling runs as a separate coroutine.
         while True:
             frame_started = loop.time()
             try:
                 status = latest_status
+                if source_player is not None:
+                    if source_revision != source_player.revision:
+                        source_revision = source_player.revision
+                        pcm_latest.clear()
+                        spectrum = Spectrum(bands=config.spectrum_bands)
+                        display.invalidate()
+                        rendered.clear()
+                        last_render_state = None
+                    if source_player.busy:
+                        status = {"source": "switching", "status": "starting"}
+                    elif status.get("source") != source_player.source:
+                        status = {"source": source_player.source, "status": "starting",
+                                  "error": source_player.error}
+                    source = status.get("source", "qobuz")
+                    if menu.view or source != "qobuz" or status.get("error"):
+                        if menu.view:
+                            labels = menu.labels()
+                        else:
+                            labels = {
+                                5: status.get("error") or status.get("status", "").upper(),
+                                6: (status.get("now_playing") or {}).get("title", ""),
+                                7: source.upper(),
+                            }
+                            controls = {"sources": "SOURCES", "previous": "PREV", "next": "NEXT",
+                                        "play": "PLAY", "pause": "PAUSE",
+                                        "toggle": "PAUSE" if status.get("status") == "playing" else "PLAY"}
+                            labels.update({key: controls[action] for key, action in key_actions.items()
+                                           if action in controls})
+                        label_state = (menu.view, labels)
+                        if label_state != last_labels:
+                            tiles = [_label_image(deck, labels.get(key, "")) for key in range(15)]
+                            if not menu.view:
+                                for key, tile in peripheral_tiles.items():
+                                    tiles[key] = tile
+                            await asyncio.to_thread(display.show_native, tiles)
+                            last_labels = label_state
+                        rendered.clear()
+                        last_render_state = None
+                        await asyncio.sleep(0.1)
+                        continue
+                if last_labels is not None:
+                    display.invalidate()
+                    rendered.clear()
+                    for key in range(deck.key_count()):
+                        show(key, "")
+                    last_labels = None
                 playback = status.get("status", "disconnected")
                 now_playing = status.get("now_playing") or last_now_playing
                 playing = playback == "playing"
@@ -314,7 +467,7 @@ async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enab
                     recent_keys.update({key: item["album_id"] for key, item in zip(available, items)})
                     tiles = render_recents(deck.key_image_format()["size"], items,
                                            recent_artwork, key_actions)
-                    await asyncio.to_thread(display.show, tiles)
+                    await asyncio.to_thread(show_tiles, tiles)
                     last_render_state = None
                 elif display_mode >= 2:
                     # Render the latest real PCM FFT, or silence when unavailable.
@@ -378,34 +531,17 @@ async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enab
                                       fitted, font=font, anchor="mm", fill=color)
                         # Volume controls on page 3 follow the configured key positions.
                         for key, action in key_actions.items():
-                            if action not in {"volume_down", "volume_up", "light_down", "light_up"}:
+                            if action not in PERIPHERAL_ACTIONS:
                                 continue
                             cx = (key % 5) * (kw + gap) + kw // 2
                             cy = (key // 5) * (kh + gap) + kh // 2
                             draw.ellipse((cx - 25, cy - 25, cx + 25, cy + 25),
                                          fill=(0, 0, 0, 115))
-                            scale = 4
-                            glyph = Image.new("RGBA", (48 * scale, 48 * scale))
-                            gd = ImageDraw.Draw(glyph)
-                            def rect(x0, y0, x1, y1):
-                                gd.rounded_rectangle(
-                                    tuple(v * scale for v in (x0, y0, x1, y1)),
-                                    radius=scale, fill="white")
-                            rect(9, 20, 15, 28)
-                            gd.polygon([(14 * scale, 20 * scale),
-                                        (23 * scale, 13 * scale),
-                                        (23 * scale, 35 * scale)], fill="white")
-                            rect(29, 23, 40, 25)
-                            if action == "volume_up":
-                                rect(34, 18, 36, 30)
-                            if action in {"light_down", "light_up"}:
-                                from .light_icons import light_icon
-                                glyph = light_icon(action == "light_up", 48 * scale)
-                            glyph = glyph.resize((48, 48), Image.Resampling.LANCZOS)
+                            glyph = peripheral_glyph(action)
                             overlay.alpha_composite(glyph, (cx - 24, cy - 24))
                         canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
                     canvas = _page_indicator(canvas, deck.key_image_format()["size"], key_actions)
-                    await asyncio.to_thread(display.show, slice_tiles(canvas, deck.key_image_format()["size"]))
+                    await asyncio.to_thread(show_tiles, slice_tiles(canvas, deck.key_image_format()["size"]))
                     last_render_state = None
                 elif artwork_bytes is not None:
                     show_overlays = display_mode == 0
@@ -413,13 +549,15 @@ async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enab
                     if state != last_render_state:
                         tiles = _artwork_tiles(deck, artwork_bytes, playing, display_metadata,
                                                remaining, None, quality, show_overlays, title_offset, len(metadata[2].split()), control_actions=key_actions)
-                        await asyncio.to_thread(display.show_native, tiles)
+                        await asyncio.to_thread(show_tiles, tiles, native=True)
                         last_render_state = state
                 else:
                     from PIL import Image
                     from StreamDeck.ImageHelpers import PILHelper
                     size = deck.key_image_format()["size"]
                     for key, action in key_actions.items():
+                        if action == "sources" and menu is not None:
+                            show(key, "SOURCES")
                         if action == "display":
                             # Use a one-key canvas while offline or without artwork.
                             image = _page_indicator(Image.new("RGB", size), size, {0: "display"})
@@ -467,6 +605,10 @@ async def run_streamdeck(config: StreamDeckConfig, dispatch, get_status, ir_enab
     try:
         await asyncio.Event().wait()
     finally:
+        if menu_task is not None:
+            if menu.view == "loading":
+                menu_task.cancel()
+            await asyncio.gather(menu_task, return_exceptions=True)
         album_presses.cancel()
         await light_presses.close()
         recents_task.cancel()

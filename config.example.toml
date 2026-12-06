@@ -37,6 +37,7 @@ rc_device = "rc2"
 "1" = "toggle"
 "2" = "next"
 "4" = "display"
+"9" = "sources"
 "10" = "volume_down"
 "11" = "volume_up"
 "13" = "light_down"
@@ -60,3 +61,45 @@ token = ""  # Long-lived access token; alternatively set HA_TOKEN in the service
 hold_seconds = 0.7
 repeat_seconds = 0.3
 step_pct = 5
+
+
+[playback]
+enabled = false  # Enable after granting access to manage qobuz-proxy.service
+audio_device = "alsa/hw:Interface,0"
+music_root = "/mnt/music/Lossless rerip"
+
+[playback.stations.lounge]
+name = "Pure Lounge"
+url = "https://mscp4.live-streams.nl:8142/lounge.ogg"
+
+[playback.stations.salad]
+name = "SomaFM Groove Salad"
+url = "https://hls.somafm.com/hls/groovesalad/FLAC/program.m3u8"
+
+[playback.stations.radiotrance]
+name = "Radio Club 80 Trance — FLAC 24/192"
+url = "https://stream.radioclub80.cl:8052/trance80.flac"
+
+[playback.stations.lapfox]
+name = "LapFox Radio — FLAC 24/48"
+url = "https://radio.lapfoxradio.com/radio/8000/stream-flac.flac"
+
+[playback.stations.bfm]
+name = "95bFM Auckland — FLAC 16/44.1"
+url = "https://streams.95bfm.com/stream112"
+
+[playback.stations.isekoi]
+name = "ISEKOI Chill Zone — FLAC 16/48"
+url = "https://public.isekoi-radio.com/listen/chill/radio.flac"
+
+[playback.stations.puretrance]
+name = "Pure Radio Trance-Electro — FLAC 16/48"
+url = "https://streamserver.pure-isp.eu/radio/8020/flac"
+
+[playback.stations.nts1]
+name = "NTS Radio 1"
+url = "https://stream-relay-geo.ntslive.net/stream?client=direct"
+
+[playback.stations.nts2]
+name = "NTS Radio 2"
+url = "https://stream-relay-geo.ntslive.net/stream2?client=direct"

@@ -63,12 +63,21 @@ class HomeAssistantConfig:
 
 
 @dataclass(slots=True)
+class PlaybackConfig:
+    enabled: bool = False
+    audio_device: str = "alsa/hw:Interface,0"
+    music_root: str = "/mnt/music/Lossless rerip"
+    stations: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class Config:
     proxy: ProxyConfig
     flirc: FlircConfig
     streamdeck: StreamDeckConfig
     ir: IRConfig = field(default_factory=IRConfig)
     home_assistant: HomeAssistantConfig = field(default_factory=HomeAssistantConfig)
+    playback: PlaybackConfig = field(default_factory=PlaybackConfig)
 
 
 def load_config(path: str | Path) -> Config:
@@ -80,6 +89,12 @@ def load_config(path: str | Path) -> Config:
     deck_raw = raw.get("streamdeck", {})
     ir_raw = raw.get("ir", {})
 
+    playback = PlaybackConfig(**raw.get("playback", {}))
+    for station in playback.stations.values():
+        if (not isinstance(station, dict) or not isinstance(station.get("name"), str)
+                or not isinstance(station.get("url"), str)
+                or not station["url"].startswith(("http://", "https://"))):
+            raise ValueError("Each playback station requires a name and HTTP(S) URL")
     ha = HomeAssistantConfig(**raw.get("home_assistant", {}))
     if not 0.3 <= ha.hold_seconds <= 5:
         raise ValueError("home_assistant.hold_seconds must be between 0.3 and 5")
@@ -129,7 +144,9 @@ def load_config(path: str | Path) -> Config:
 
     actions = {"play", "pause", "toggle", "next", "previous", "volume_down", "volume_up"}
     buttons = {int(k): v for k, v in deck_raw.get("buttons", StreamDeckConfig().buttons).items()}
-    if any(not 0 <= k < 15 or v not in actions | {"display", "light_down", "light_up"} for k, v in buttons.items()):
+    if playback.enabled and "buttons" not in deck_raw:
+        buttons[9] = "sources"
+    if any(not 0 <= k < 15 or v not in actions | {"display", "sources", "light_down", "light_up"} for k, v in buttons.items()):
         raise ValueError("streamdeck.buttons requires keys 0–14 and supported actions")
     receive = {int(k, 0) if isinstance(k, str) else k: v
                for k, v in ir_raw.get("receive", IRConfig().receive).items()}
@@ -141,6 +158,7 @@ def load_config(path: str | Path) -> Config:
     ir_raw = {**ir_raw, "receive": receive, "transmit": transmit}
 
     return Config(
+        playback=playback,
         home_assistant=ha,
         ir=IRConfig(**ir_raw),
         proxy=ProxyConfig(
